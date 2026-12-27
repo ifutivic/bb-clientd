@@ -44,6 +44,7 @@ local cache(size) = {
   // Options that users can override.
   casBlocksSizeBytes:: 100 * 1024 * 1024 * 1024,
   filePoolSizeBytes:: 100 * 1024 * 1024 * 1024,
+  namedAttributesSizeBytes:: 1024 * 1024 * 1024,
 
   // Keep decompressed chunks in memory for overlapping file reads.
   // A tiny file uses one entry, just like a chunk of a large file.
@@ -228,6 +229,15 @@ local cache(size) = {
     path: cacheDirectory + '/filepool',
     sizeBytes: $.filePoolSizeBytes,
   } } },
+
+  // Backing store for extended attributes of files and directories
+  // created in the virtual file system. These are stored separately
+  // from the file pool, as macOS attaches a tiny extended attribute to
+  // every file and directory it creates.
+  namedAttributesBlockDevice: { file: {
+    path: cacheDirectory + '/named_attributes',
+    sizeBytes: $.namedAttributesSizeBytes,
+  } },
 
   // The location where contents of the "outputs" are stored, so that
   // they may be restored after restarts of bb_clientd. Because data is

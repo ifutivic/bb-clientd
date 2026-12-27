@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +24,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/auth"
 	blobstore_configuration "github.com/buildbarn/bb-storage/pkg/blobstore/configuration"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcservers"
+	"github.com/buildbarn/bb-storage/pkg/blockdevice"
 	"github.com/buildbarn/bb-storage/pkg/builder"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
 	bb_cas "github.com/buildbarn/bb-storage/pkg/cas"
@@ -85,6 +87,10 @@ func newCASServer(casInfo blobstore_configuration.ContentAddressableStorageInfo,
 	)
 }
 
+// namedAttributesSectorSizeBytes is the size of the sectors in which
+// extended attributes are stored, if they are stored separately.
+const namedAttributesSectorSizeBytes = 64
+
 func main() {
 	program.RunMain(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
 		if len(os.Args) != 2 {
@@ -125,6 +131,26 @@ func main() {
 		filePool, err := pool.NewFilePoolFromConfiguration(configuration.FilePool)
 		if err != nil {
 			return util.StatusWrap(err, "Failed to create file pool")
+		}
+
+		// Storage of extended attributes. These tend to be tiny, so
+		// use a sector size that is far smaller than that of the
+		// block device.
+		namedAttributesFilePool := filePool
+		if blockDeviceConfiguration := configuration.NamedAttributesBlockDevice; blockDeviceConfiguration != nil {
+			blockDevice, sectorSizeBytes, sectorCount, err := blockdevice.NewBlockDeviceFromConfiguration(blockDeviceConfiguration, true)
+			if err != nil {
+				return util.StatusWrap(err, "Failed to create named attributes block device")
+			}
+			sectorCount *= int64(sectorSizeBytes / namedAttributesSectorSizeBytes)
+			if sectorCount > math.MaxUint32 {
+				return status.Errorf(codes.InvalidArgument, "Named attributes block device has %d sectors, while only %d may be addressed", sectorCount, uint32(math.MaxUint32))
+			}
+			namedAttributesFilePool = pool.NewBlockDeviceBackedFilePool(
+				blockDevice,
+				pool.NewBitmapSectorAllocator(uint32(sectorCount)),
+				namedAttributesSectorSizeBytes,
+			)
 		}
 
 		// Separate decorators that do retries in case of read
@@ -327,7 +353,7 @@ func main() {
 			rootHandleAllocator.New(),
 			path.LocalFormat,
 		)
-		outputPathFactory := cd_vfs.NewInMemoryOutputPathFactory(filePool, symlinkFactory, rootHandleAllocator, sort.Sort, clock.SystemClock)
+		outputPathFactory := cd_vfs.NewInMemoryOutputPathFactory(filePool, namedAttributesFilePool, symlinkFactory, rootHandleAllocator, sort.Sort, clock.SystemClock)
 		if persistencyConfiguration := configuration.OutputPathPersistency; persistencyConfiguration != nil {
 			// Upload local files at the end of every build. This
 			// decorator needs to be added before
@@ -399,7 +425,7 @@ func main() {
 		namedAttributesFactory := re_vfs.NewInMemoryNamedAttributesFactory(
 			re_vfs.NewHandleAllocatingFileAllocator(
 				re_vfs.NewPoolBackedFileAllocator(
-					filePool,
+					namedAttributesFilePool,
 					util.DefaultErrorLogger,
 					defaultAttributesSetter,
 					re_vfs.InNamedAttributeDirectoryNamedAttributesFactory,
