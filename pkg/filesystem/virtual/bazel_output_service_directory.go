@@ -2,6 +2,8 @@ package virtual
 
 import (
 	"context"
+	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 
@@ -78,6 +80,7 @@ type BazelOutputServiceDirectory struct {
 	directoryFetcher        re_cas.DirectoryFetcher
 	symlinkFactory          virtual.SymlinkFactory
 	maximumTreeSizeBytes    int64
+	kernelCacheRefresher    KernelCacheRefresher
 
 	lock          sync.Mutex
 	changeID      uint64
@@ -106,6 +109,7 @@ func NewBazelOutputServiceDirectory(
 	directoryFetcher re_cas.DirectoryFetcher,
 	symlinkFactory virtual.SymlinkFactory,
 	maximumTreeSizeBytes int64,
+	kernelCacheRefresher KernelCacheRefresher,
 ) *BazelOutputServiceDirectory {
 	d := &BazelOutputServiceDirectory{
 		handleAllocator:         handleAllocator,
@@ -117,6 +121,7 @@ func NewBazelOutputServiceDirectory(
 		directoryFetcher:        directoryFetcher,
 		symlinkFactory:          symlinkFactory,
 		maximumTreeSizeBytes:    maximumTreeSizeBytes,
+		kernelCacheRefresher:    kernelCacheRefresher,
 
 		outputBaseIDs: map[path.Component]*outputPathState{},
 		buildIDs:      map[string]*outputPathState{},
@@ -196,6 +201,7 @@ func (d *BazelOutputServiceDirectory) Clean(ctx context.Context, request *bazelo
 		d.lock.Unlock()
 
 		d.handle.NotifyRemoval(outputBaseID)
+		d.kernelCacheRefresher.RefreshDirectory(".")
 	} else if err := d.outputPathFactory.Clean(outputBaseID); err != nil {
 		// This output path hasn't been accessed since startup.
 		// It may be the case that there is persistent state
@@ -232,14 +238,33 @@ func (d *BazelOutputServiceDirectory) findMissingAndRemove(ctx context.Context, 
 	return nil
 }
 
+// refreshDirectories makes the kernel pick up changes to directories
+// within a single output path. Parent directories are refreshed before
+// their children, so that children are resolved properly.
+func (d *BazelOutputServiceDirectory) refreshDirectories(outputBaseID path.Component, directories map[string]struct{}) {
+	directoryPaths := make([]string, 0, len(directories))
+	for directoryPath := range directories {
+		directoryPaths = append(directoryPaths, filepath.Join(outputBaseID.String(), directoryPath))
+	}
+	slices.Sort(directoryPaths)
+	for _, directoryPath := range directoryPaths {
+		d.kernelCacheRefresher.RefreshDirectory(directoryPath)
+	}
+}
+
 // filterMissingChildren is called during StartBuild() to traverse over
 // all files in the output path, calling FindMissingBlobs() on them to
 // ensure that they will not disappear during the build. Any files that
 // are missing are removed from the output path.
-func (d *BazelOutputServiceDirectory) filterMissingChildren(ctx context.Context, rootDirectory virtual.PrepopulatedDirectory, digestFunction digest.Function) error {
+func (d *BazelOutputServiceDirectory) filterMissingChildren(ctx context.Context, rootDirectory virtual.PrepopulatedDirectory, digestFunction digest.Function, changedDirectories map[string]struct{}) error {
 	queue := map[digest.Digest][]func() error{}
 	var savedErr error
-	if err := rootDirectory.FilterChildren(func(node virtual.InitialChild, removeFunc virtual.ChildRemover) bool {
+	if err := rootDirectory.FilterChildren(func(directoryPath *path.Trace, node virtual.InitialChild, removeChild virtual.ChildRemover) bool {
+		removeFunc := func() error {
+			changedDirectories[directoryPath.GetUNIXString()] = struct{}{}
+			return removeChild()
+		}
+
 		// Obtain the transitive closure of digests on which
 		// this file or directory depends.
 		var p virtual.ApplyGetContainingDigests
@@ -358,6 +383,7 @@ func (d *BazelOutputServiceDirectory) StartBuild(ctx context.Context, request *b
 	defer release()
 
 	d.lock.Lock()
+	createdOutputPath := false
 	state, ok := d.buildIDs[request.BuildId]
 	if !ok {
 		state, ok = d.outputBaseIDs[outputBaseID]
@@ -404,6 +430,7 @@ func (d *BazelOutputServiceDirectory) StartBuild(ctx context.Context, request *b
 			state.previous.next = state
 			state.next.previous = state
 			d.changeID++
+			createdOutputPath = true
 		}
 
 		// Register the new build ID. StageArtifacts() and BatchStat()
@@ -416,6 +443,9 @@ func (d *BazelOutputServiceDirectory) StartBuild(ctx context.Context, request *b
 		d.buildIDs[request.BuildId] = state
 	}
 	d.lock.Unlock()
+	if createdOutputPath {
+		d.kernelCacheRefresher.RefreshDirectory(".")
+	}
 
 	// Call ContentAddressableStorage.FindMissingBlobs() on all of
 	// the files and tree objects contained within the output path,
@@ -423,7 +453,10 @@ func (d *BazelOutputServiceDirectory) StartBuild(ctx context.Context, request *b
 	// during the build. Remove all of the files and directories
 	// that are missing, so that the client can detect their absence
 	// and rebuild them.
-	if err := d.filterMissingChildren(ctx, state.rootDirectory, digestFunction); err != nil {
+	changedDirectories := map[string]struct{}{}
+	err = d.filterMissingChildren(ctx, state.rootDirectory, digestFunction, changedDirectories)
+	d.refreshDirectories(outputBaseID, changedDirectories)
+	if err != nil {
 		return nil, util.StatusWrap(err, "Failed to filter contents of the output path")
 	}
 
@@ -462,15 +495,22 @@ func (d *BazelOutputServiceDirectory) getOutputPathAndBuildState(buildID string)
 // to be created.
 type parentDirectoryCreatingComponentWalker struct {
 	path.TerminalNameTrackingComponentWalker
-	stack util.NonEmptyStack[virtual.PrepopulatedDirectory]
+	stack              util.NonEmptyStack[virtual.PrepopulatedDirectory]
+	paths              util.NonEmptyStack[*path.Trace]
+	changedDirectories map[string]struct{}
 }
 
 func (cw *parentDirectoryCreatingComponentWalker) OnDirectory(name path.Component) (path.GotDirectoryOrSymlink, error) {
+	// Always refresh parent directories, even if the child already
+	// exists. It may have been created by another call that hasn't
+	// refreshed them yet.
+	cw.changedDirectories[cw.paths.Peek().GetUNIXString()] = struct{}{}
 	child, err := cw.stack.Peek().CreateAndEnterPrepopulatedDirectory(name)
 	if err != nil {
 		return nil, err
 	}
 	cw.stack.Push(child)
+	cw.paths.Push(cw.paths.Peek().Append(name))
 	return path.GotDirectory{
 		Child:        cw,
 		IsReversible: true,
@@ -481,13 +521,16 @@ func (cw *parentDirectoryCreatingComponentWalker) OnUp() (path.ComponentWalker, 
 	if _, ok := cw.stack.PopSingle(); !ok {
 		return nil, status.Error(codes.InvalidArgument, "Path resolves to a location outside the output path")
 	}
+	cw.paths.PopSingle()
 	return cw, nil
 }
 
-func (d *BazelOutputServiceDirectory) stageSingleArtifact(ctx context.Context, artifact *bazeloutputservice.StageArtifactsRequest_Artifact, outputPathState *outputPathState, buildState *buildState) error {
+func (d *BazelOutputServiceDirectory) stageSingleArtifact(ctx context.Context, artifact *bazeloutputservice.StageArtifactsRequest_Artifact, outputPathState *outputPathState, buildState *buildState, changedDirectories map[string]struct{}) error {
 	// Resolve the parent directory and filename of the artifact to create.
 	outputParentCreator := parentDirectoryCreatingComponentWalker{
-		stack: util.NewNonEmptyStack[virtual.PrepopulatedDirectory](outputPathState.rootDirectory),
+		stack:              util.NewNonEmptyStack[virtual.PrepopulatedDirectory](outputPathState.rootDirectory),
+		paths:              util.NewNonEmptyStack[*path.Trace](nil),
+		changedDirectories: changedDirectories,
 	}
 	if err := path.Resolve(path.UNIXFormat.NewParser(artifact.Path), path.NewRelativeScopeWalker(&outputParentCreator)); err != nil {
 		return util.StatusWrap(err, "Failed to resolve path")
@@ -496,6 +539,7 @@ func (d *BazelOutputServiceDirectory) stageSingleArtifact(ctx context.Context, a
 	if name == nil {
 		return status.Errorf(codes.InvalidArgument, "Path resolves to a directory")
 	}
+	changedDirectories[outputParentCreator.paths.Peek().GetUNIXString()] = struct{}{}
 
 	anyLocator, err := artifact.Locator.UnmarshalNew()
 	if err != nil {
@@ -571,15 +615,17 @@ func (d *BazelOutputServiceDirectory) StageArtifacts(ctx context.Context, reques
 		return nil, err
 	}
 
+	changedDirectories := map[string]struct{}{}
 	responses := make([]*bazeloutputservice.StageArtifactsResponse_Response, 0, len(request.Artifacts))
 	for _, artifact := range request.Artifacts {
 		responses = append(
 			responses,
 			&bazeloutputservice.StageArtifactsResponse_Response{
-				Status: status.Convert(d.stageSingleArtifact(ctx, artifact, outputPathState, buildState)).Proto(),
+				Status: status.Convert(d.stageSingleArtifact(ctx, artifact, outputPathState, buildState, changedDirectories)).Proto(),
 			},
 		)
 	}
+	d.refreshDirectories(outputPathState.outputBaseID, changedDirectories)
 	return &bazeloutputservice.StageArtifactsResponse{
 		Responses: responses,
 	}, nil

@@ -70,6 +70,7 @@ gomock(
         "CASDirectoryContext",
         "DigestLookupFunc",
         "InstanceNameLookupFunc",
+        "KernelCacheRefresher",
         "OutputPath",
         "OutputPathFactory",
     ],

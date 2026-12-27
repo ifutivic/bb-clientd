@@ -41,6 +41,7 @@ func TestBazelOutputServiceDirectoryClean(t *testing.T) {
 	retryingCdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
 	directoryFetcher := mock.NewMockDirectoryFetcher(ctrl)
 	symlinkFactory := mock.NewMockSymlinkFactory(ctrl)
+	kernelCacheRefresher := mock.NewMockKernelCacheRefresher(ctrl)
 	dHandleAllocation := mock.NewMockStatefulHandleAllocation(ctrl)
 	handleAllocator.EXPECT().New().Return(dHandleAllocation)
 	dHandle := mock.NewMockStatefulDirectoryHandle(ctrl)
@@ -59,6 +60,7 @@ func TestBazelOutputServiceDirectoryClean(t *testing.T) {
 		directoryFetcher,
 		symlinkFactory,
 		/* maximumTreeSizeBytes = */ 10000,
+		kernelCacheRefresher,
 	)
 
 	t.Run("InvalidOutputBaseID", func(t *testing.T) {
@@ -90,6 +92,7 @@ func TestBazelOutputServiceDirectoryClean(t *testing.T) {
 		casFileHandleAllocator := mock.NewMockStatelessHandleAllocator(ctrl)
 		casFileHandleAllocation.EXPECT().AsStatelessAllocator().Return(casFileHandleAllocator)
 		outputPath := mock.NewMockOutputPath(ctrl)
+		kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 		outputPathFactory.EXPECT().StartInitialBuild(
 			path.MustNewComponent("a448da900e7bd4b025ab91da2aba6244"),
 			gomock.Any(),
@@ -128,6 +131,7 @@ func TestBazelOutputServiceDirectoryClean(t *testing.T) {
 		// A second removal attempt succeeds.
 		outputPath.EXPECT().RemoveAllChildren(true)
 		dHandle.EXPECT().NotifyRemoval(path.MustNewComponent("a448da900e7bd4b025ab91da2aba6244"))
+		kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 		_, err = d.Clean(ctx, &bazeloutputservice.CleanRequest{
 			OutputBaseId: "a448da900e7bd4b025ab91da2aba6244",
 		})
@@ -156,6 +160,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 	retryingCdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
 	directoryFetcher := mock.NewMockDirectoryFetcher(ctrl)
 	symlinkFactory := mock.NewMockSymlinkFactory(ctrl)
+	kernelCacheRefresher := mock.NewMockKernelCacheRefresher(ctrl)
 	dHandleAllocation := mock.NewMockStatefulHandleAllocation(ctrl)
 	handleAllocator.EXPECT().New().Return(dHandleAllocation)
 	dHandle := mock.NewMockStatefulDirectoryHandle(ctrl)
@@ -174,6 +179,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 		directoryFetcher,
 		symlinkFactory,
 		/* maximumTreeSizeBytes = */ 10000,
+		kernelCacheRefresher,
 	)
 
 	t.Run("InvalidOutputBaseID", func(t *testing.T) {
@@ -256,6 +262,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 		casFileHandleAllocator := mock.NewMockStatelessHandleAllocator(ctrl)
 		casFileHandleAllocation.EXPECT().AsStatelessAllocator().Return(casFileHandleAllocator)
 		outputPath := mock.NewMockOutputPath(ctrl)
+		kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 		outputPathFactory.EXPECT().StartInitialBuild(
 			path.MustNewComponent("9da951b8cb759233037166e28f7ea186"),
 			gomock.Any(),
@@ -309,6 +316,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 			// because its contents cannot be loaded from
 			// the Content Addressable Storage.
 			outputPath.EXPECT().FilterChildren(gomock.Any()).DoAndReturn(func(childFilter re_vfs.ChildFilter) error {
+				directoryPath := (*path.Trace)(nil).Append(path.MustNewComponent("a"))
 				child := mock.NewMockInitialContentsFetcher(ctrl)
 				child.EXPECT().VirtualApply(gomock.Any()).
 					Do(func(data any) {
@@ -317,7 +325,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					}).
 					Return(true)
 				remover := mock.NewMockChildRemover(ctrl)
-				require.False(t, childFilter(re_vfs.InitialChild{}.FromDirectory(child), remover.Call))
+				require.False(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromDirectory(child), remover.Call))
 				return nil
 			})
 
@@ -338,7 +346,9 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 			// directory cannot be loaded, because it's
 			// absent, and removing its contents locally
 			// fails due to local storage errors.
+			kernelCacheRefresher.EXPECT().RefreshDirectory("9da951b8cb759233037166e28f7ea186/a")
 			outputPath.EXPECT().FilterChildren(gomock.Any()).DoAndReturn(func(childFilter re_vfs.ChildFilter) error {
+				directoryPath := (*path.Trace)(nil).Append(path.MustNewComponent("a"))
 				child := mock.NewMockInitialContentsFetcher(ctrl)
 				child.EXPECT().VirtualApply(gomock.Any()).
 					Do(func(data any) {
@@ -348,7 +358,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					Return(true)
 				remover := mock.NewMockChildRemover(ctrl)
 				remover.EXPECT().Call().Return(status.Error(codes.Internal, "Disk on fire"))
-				require.False(t, childFilter(re_vfs.InitialChild{}.FromDirectory(child), remover.Call))
+				require.False(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromDirectory(child), remover.Call))
 				return nil
 			})
 
@@ -369,7 +379,9 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 			// path uses a different instance name. This
 			// file should be removed to prevent unnecessary
 			// copying of files between clusters.
+			kernelCacheRefresher.EXPECT().RefreshDirectory("9da951b8cb759233037166e28f7ea186/a")
 			outputPath.EXPECT().FilterChildren(gomock.Any()).DoAndReturn(func(childFilter re_vfs.ChildFilter) error {
+				directoryPath := (*path.Trace)(nil).Append(path.MustNewComponent("a"))
 				child := mock.NewMockLinkableLeaf(ctrl)
 				child.EXPECT().VirtualApply(gomock.Any()).
 					Do(func(data any) {
@@ -379,7 +391,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					Return(true)
 				remover := mock.NewMockChildRemover(ctrl)
 				remover.EXPECT().Call().Return(status.Error(codes.Internal, "Disk on fire"))
-				require.False(t, childFilter(re_vfs.InitialChild{}.FromLeaf(child), remover.Call))
+				require.False(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromLeaf(child), remover.Call))
 				return nil
 			})
 
@@ -405,6 +417,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 			// existence remotely.
 			digests := digest.MustNewDigest("my-cluster", remoteexecution.DigestFunction_MD5, "338db227a0de09b4309e928cdbb7d40a", 42).ToSingletonSet()
 			outputPath.EXPECT().FilterChildren(gomock.Any()).DoAndReturn(func(childFilter re_vfs.ChildFilter) error {
+				directoryPath := (*path.Trace)(nil).Append(path.MustNewComponent("a"))
 				child := mock.NewMockLinkableLeaf(ctrl)
 				child.EXPECT().VirtualApply(gomock.Any()).
 					Do(func(data any) {
@@ -413,7 +426,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					}).
 					Return(true)
 				remover := mock.NewMockChildRemover(ctrl)
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromLeaf(child), remover.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromLeaf(child), remover.Call))
 				return nil
 			})
 			cdcParametersFetcher.EXPECT().FetchCDCParameters(ctx, instanceName).Return(params, nil)
@@ -444,7 +457,9 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 			// storage.
 			digests := digest.MustNewDigest("my-cluster", remoteexecution.DigestFunction_MD5, "338db227a0de09b4309e928cdbb7d40a", 42).ToSingletonSet()
 			remover := mock.NewMockChildRemover(ctrl)
+			kernelCacheRefresher.EXPECT().RefreshDirectory("9da951b8cb759233037166e28f7ea186/a")
 			outputPath.EXPECT().FilterChildren(gomock.Any()).DoAndReturn(func(childFilter re_vfs.ChildFilter) error {
+				directoryPath := (*path.Trace)(nil).Append(path.MustNewComponent("a"))
 				child := mock.NewMockLinkableLeaf(ctrl)
 				child.EXPECT().VirtualApply(gomock.Any()).
 					Do(func(data any) {
@@ -452,7 +467,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 						p.ContainingDigests = digests
 					}).
 					Return(true)
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromLeaf(child), remover.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromLeaf(child), remover.Call))
 				return nil
 			})
 			cdcParametersFetcher.EXPECT().FetchCDCParameters(ctx, instanceName).Return(params, nil)
@@ -480,7 +495,9 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 		t.Run("Success", func(t *testing.T) {
 			remover4 := mock.NewMockChildRemover(ctrl)
 			remover7 := mock.NewMockChildRemover(ctrl)
+			kernelCacheRefresher.EXPECT().RefreshDirectory("9da951b8cb759233037166e28f7ea186/a")
 			outputPath.EXPECT().FilterChildren(gomock.Any()).DoAndReturn(func(childFilter re_vfs.ChildFilter) error {
+				directoryPath := (*path.Trace)(nil).Append(path.MustNewComponent("a"))
 				// Serve a file that uses a different instance
 				// name. It should get removed immediately.
 				child1 := mock.NewMockLinkableLeaf(ctrl)
@@ -492,7 +509,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					Return(true)
 				remover1 := mock.NewMockChildRemover(ctrl)
 				remover1.EXPECT().Call()
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromLeaf(child1), remover1.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromLeaf(child1), remover1.Call))
 
 				// Serve a file that uses a different
 				// hashing algorithm. It should also get
@@ -506,7 +523,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					Return(true)
 				remover2 := mock.NewMockChildRemover(ctrl)
 				remover2.EXPECT().Call()
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromLeaf(child2), remover2.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromLeaf(child2), remover2.Call))
 
 				// A file which we'll later report as present.
 				child3 := mock.NewMockLinkableLeaf(ctrl)
@@ -517,7 +534,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					}).
 					Return(true)
 				remover3 := mock.NewMockChildRemover(ctrl)
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromLeaf(child3), remover3.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromLeaf(child3), remover3.Call))
 
 				// A file which we'll later report as missing.
 				child4 := mock.NewMockLinkableLeaf(ctrl)
@@ -527,7 +544,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 						p.ContainingDigests = digest.MustNewDigest("my-cluster", remoteexecution.DigestFunction_MD5, "9435918583fd2e37882751bbc51f4085", 4).ToSingletonSet()
 					}).
 					Return(true)
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromLeaf(child4), remover4.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromLeaf(child4), remover4.Call))
 
 				// A directory that no longer exists. It
 				// should be removed immediately.
@@ -540,7 +557,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					Return(true)
 				remover5 := mock.NewMockChildRemover(ctrl)
 				remover5.EXPECT().Call()
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromDirectory(child5), remover5.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromDirectory(child5), remover5.Call))
 
 				// A directory for which all files exist.
 				child6 := mock.NewMockInitialContentsFetcher(ctrl)
@@ -554,7 +571,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 					}).
 					Return(true)
 				remover6 := mock.NewMockChildRemover(ctrl)
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromDirectory(child6), remover6.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromDirectory(child6), remover6.Call))
 
 				// A directory for which one file does not
 				// exist. It should be removed later on.
@@ -568,7 +585,7 @@ func TestBazelOutputServiceDirectoryStartBuild(t *testing.T) {
 							Build()
 					}).
 					Return(true)
-				require.True(t, childFilter(re_vfs.InitialChild{}.FromDirectory(child7), remover7.Call))
+				require.True(t, childFilter(directoryPath, re_vfs.InitialChild{}.FromDirectory(child7), remover7.Call))
 				return nil
 			})
 
@@ -627,6 +644,7 @@ func TestBazelOutputServiceDirectoryStageArtifacts(t *testing.T) {
 	retryingCdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
 	directoryFetcher := mock.NewMockDirectoryFetcher(ctrl)
 	symlinkFactory := mock.NewMockSymlinkFactory(ctrl)
+	kernelCacheRefresher := mock.NewMockKernelCacheRefresher(ctrl)
 	dHandleAllocation := mock.NewMockStatefulHandleAllocation(ctrl)
 	handleAllocator.EXPECT().New().Return(dHandleAllocation)
 	dHandle := mock.NewMockStatefulDirectoryHandle(ctrl)
@@ -645,6 +663,7 @@ func TestBazelOutputServiceDirectoryStageArtifacts(t *testing.T) {
 		directoryFetcher,
 		symlinkFactory,
 		/* maximumTreeSizeBytes = */ 10000,
+		kernelCacheRefresher,
 	)
 
 	t.Run("InvalidBuildID", func(t *testing.T) {
@@ -672,6 +691,7 @@ func TestBazelOutputServiceDirectoryStageArtifacts(t *testing.T) {
 	casFileHandleAllocator := mock.NewMockStatelessHandleAllocator(ctrl)
 	casFileHandleAllocation.EXPECT().AsStatelessAllocator().Return(casFileHandleAllocator)
 	outputPath := mock.NewMockOutputPath(ctrl)
+	kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 	outputPathFactory.EXPECT().StartInitialBuild(
 		path.MustNewComponent("c6adef0d5ca1888a4aa847fb51229a8c"),
 		gomock.Any(),
@@ -703,6 +723,7 @@ func TestBazelOutputServiceDirectoryStageArtifacts(t *testing.T) {
 		// We should forbid the creation of directories in the
 		// output directory that are too big, as attempting to
 		// access those would fail anyway.
+		kernelCacheRefresher.EXPECT().RefreshDirectory("c6adef0d5ca1888a4aa847fb51229a8c")
 		locator, err := anypb.New(&bazeloutputservicerev2.TreeArtifactLocator{
 			TreeDigest: &remoteexecution.Digest{
 				Hash:      "b2bc8901bd2dfc25e0e43f0a1eaf8758",
@@ -733,6 +754,10 @@ func TestBazelOutputServiceDirectoryStageArtifacts(t *testing.T) {
 		child := mock.NewMockPrepopulatedDirectory(ctrl)
 		outputPath.EXPECT().CreateAndEnterPrepopulatedDirectory(path.MustNewComponent("b")).
 			Return(child, nil).Times(2)
+		gomock.InOrder(
+			kernelCacheRefresher.EXPECT().RefreshDirectory("c6adef0d5ca1888a4aa847fb51229a8c"),
+			kernelCacheRefresher.EXPECT().RefreshDirectory("c6adef0d5ca1888a4aa847fb51229a8c/b"),
+		)
 
 		// Creation of "file".
 		casFileHandleAllocation := mock.NewMockStatelessHandleAllocation(ctrl)
@@ -796,6 +821,7 @@ func TestBazelOutputServiceDirectoryBatchStat(t *testing.T) {
 	retryingCdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
 	directoryFetcher := mock.NewMockDirectoryFetcher(ctrl)
 	symlinkFactory := mock.NewMockSymlinkFactory(ctrl)
+	kernelCacheRefresher := mock.NewMockKernelCacheRefresher(ctrl)
 	dHandleAllocation := mock.NewMockStatefulHandleAllocation(ctrl)
 	handleAllocator.EXPECT().New().Return(dHandleAllocation)
 	dHandle := mock.NewMockStatefulDirectoryHandle(ctrl)
@@ -814,6 +840,7 @@ func TestBazelOutputServiceDirectoryBatchStat(t *testing.T) {
 		directoryFetcher,
 		symlinkFactory,
 		/* maximumTreeSizeBytes = */ 10000,
+		kernelCacheRefresher,
 	)
 
 	t.Run("InvalidBuildID", func(t *testing.T) {
@@ -831,6 +858,7 @@ func TestBazelOutputServiceDirectoryBatchStat(t *testing.T) {
 	casFileHandleAllocator := mock.NewMockStatelessHandleAllocator(ctrl)
 	casFileHandleAllocation.EXPECT().AsStatelessAllocator().Return(casFileHandleAllocator)
 	outputPath := mock.NewMockOutputPath(ctrl)
+	kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 	outputPathFactory.EXPECT().StartInitialBuild(
 		path.MustNewComponent("9da951b8cb759233037166e28f7ea186"),
 		gomock.Any(),
@@ -1093,6 +1121,7 @@ func TestBazelOutputServiceDirectoryVirtualLookup(t *testing.T) {
 	retryingCdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
 	directoryFetcher := mock.NewMockDirectoryFetcher(ctrl)
 	symlinkFactory := mock.NewMockSymlinkFactory(ctrl)
+	kernelCacheRefresher := mock.NewMockKernelCacheRefresher(ctrl)
 	dHandleAllocation := mock.NewMockStatefulHandleAllocation(ctrl)
 	handleAllocator.EXPECT().New().Return(dHandleAllocation)
 	dHandle := mock.NewMockStatefulDirectoryHandle(ctrl)
@@ -1111,6 +1140,7 @@ func TestBazelOutputServiceDirectoryVirtualLookup(t *testing.T) {
 		directoryFetcher,
 		symlinkFactory,
 		/* maximumTreeSizeBytes = */ 10000,
+		kernelCacheRefresher,
 	)
 
 	// No output paths exist, so VirtualLookup() should always fail.
@@ -1124,6 +1154,7 @@ func TestBazelOutputServiceDirectoryVirtualLookup(t *testing.T) {
 	casFileHandleAllocator := mock.NewMockStatelessHandleAllocator(ctrl)
 	casFileHandleAllocation.EXPECT().AsStatelessAllocator().Return(casFileHandleAllocator)
 	outputPath := mock.NewMockOutputPath(ctrl)
+	kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 	outputPathFactory.EXPECT().StartInitialBuild(
 		path.MustNewComponent("eaf1d65b7ab802934e6b57d0e14b3f30"),
 		gomock.Any(),
@@ -1168,6 +1199,7 @@ func TestBazelOutputServiceDirectoryVirtualLookup(t *testing.T) {
 	// Remove the output path.
 	outputPath.EXPECT().RemoveAllChildren(true)
 	dHandle.EXPECT().NotifyRemoval(path.MustNewComponent("eaf1d65b7ab802934e6b57d0e14b3f30"))
+	kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 
 	_, err = d.Clean(ctx, &bazeloutputservice.CleanRequest{
 		OutputBaseId: "eaf1d65b7ab802934e6b57d0e14b3f30",
@@ -1193,6 +1225,7 @@ func TestBazelOutputServiceDirectoryVirtualReadDir(t *testing.T) {
 	retryingCdcParametersFetcher := mock.NewMockCDCParametersFetcher(ctrl)
 	directoryFetcher := mock.NewMockDirectoryFetcher(ctrl)
 	symlinkFactory := mock.NewMockSymlinkFactory(ctrl)
+	kernelCacheRefresher := mock.NewMockKernelCacheRefresher(ctrl)
 	dHandleAllocation := mock.NewMockStatefulHandleAllocation(ctrl)
 	handleAllocator.EXPECT().New().Return(dHandleAllocation)
 	dHandle := mock.NewMockStatefulDirectoryHandle(ctrl)
@@ -1211,6 +1244,7 @@ func TestBazelOutputServiceDirectoryVirtualReadDir(t *testing.T) {
 		directoryFetcher,
 		symlinkFactory,
 		/* maximumTreeSizeBytes = */ 10000,
+		kernelCacheRefresher,
 	)
 
 	t.Run("InitialState", func(t *testing.T) {
@@ -1230,6 +1264,7 @@ func TestBazelOutputServiceDirectoryVirtualReadDir(t *testing.T) {
 	casFileHandleAllocator1 := mock.NewMockStatelessHandleAllocator(ctrl)
 	casFileHandleAllocation1.EXPECT().AsStatelessAllocator().Return(casFileHandleAllocator1)
 	outputPath1 := mock.NewMockOutputPath(ctrl)
+	kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 	outputPathFactory.EXPECT().StartInitialBuild(
 		path.MustNewComponent("83f3e6ff93a5403cbfb14682d8165968"),
 		gomock.Any(),
@@ -1261,6 +1296,7 @@ func TestBazelOutputServiceDirectoryVirtualReadDir(t *testing.T) {
 	casFileHandleAllocator2 := mock.NewMockStatelessHandleAllocator(ctrl)
 	casFileHandleAllocation2.EXPECT().AsStatelessAllocator().Return(casFileHandleAllocator2)
 	outputPath2 := mock.NewMockOutputPath(ctrl)
+	kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 	outputPathFactory.EXPECT().StartInitialBuild(
 		path.MustNewComponent("d4b145a6191c6d8d037d13986274d08d"),
 		gomock.Any(),
@@ -1364,6 +1400,7 @@ func TestBazelOutputServiceDirectoryVirtualReadDir(t *testing.T) {
 	// Remove all output paths.
 	outputPath1.EXPECT().RemoveAllChildren(true)
 	dHandle.EXPECT().NotifyRemoval(path.MustNewComponent("83f3e6ff93a5403cbfb14682d8165968"))
+	kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 	_, err = d.Clean(ctx, &bazeloutputservice.CleanRequest{
 		OutputBaseId: "83f3e6ff93a5403cbfb14682d8165968",
 	})
@@ -1371,6 +1408,7 @@ func TestBazelOutputServiceDirectoryVirtualReadDir(t *testing.T) {
 
 	outputPath2.EXPECT().RemoveAllChildren(true)
 	dHandle.EXPECT().NotifyRemoval(path.MustNewComponent("d4b145a6191c6d8d037d13986274d08d"))
+	kernelCacheRefresher.EXPECT().RefreshDirectory(".")
 	_, err = d.Clean(ctx, &bazeloutputservice.CleanRequest{
 		OutputBaseId: "d4b145a6191c6d8d037d13986274d08d",
 	})
@@ -1412,6 +1450,7 @@ func TestBazelOutputServiceDirectoryLifecycleContention(t *testing.T) {
 					mock.NewMockDirectoryFetcher(ctrl),
 					mock.NewMockSymlinkFactory(ctrl),
 					10000,
+					cd_vfs.NewNoopKernelCacheRefresher(),
 				)
 
 				casFileHandleAllocation := mock.NewMockStatefulHandleAllocation(ctrl)
